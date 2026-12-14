@@ -5,6 +5,12 @@ import { isLocale } from '../shared/i18n'
 import { spokenOf, type Spoken } from '../shared/spoken'
 import { isRecordingIndicator, type RecordingIndicator, type TranscriptionTiming, type SummaryTiming } from '../shared/types'
 import type { MeetingReminders } from '../shared/preCall'
+import { normalizeRemoteLlmConfig, type RemoteLlmConfig, type RemoteLlmPublicConfig } from '../shared/remoteLlm'
+
+export type StoredRemoteLlm = Partial<RemoteLlmConfig> & {
+  /** API key sealed via Electron safeStorage (never returned to the renderer). */
+  apiKeySealed?: string
+}
 
 /** theme: light or dark regardless of the system; follows the system when left out. language: the interface's, the computer's when left out */
 export type Settings = { theme?: 'light' | 'dark'; language?: string; /** what the person is called in their meetings; their Mac's full name when left out */ myName?: string
@@ -110,7 +116,15 @@ export type Settings = { theme?: 'light' | 'dark'; language?: string; /** what t
   /** new versions download by themselves; on unless turned off */
   autoUpdate?: boolean
   /** when the updater last fetched latest*.yml (ms): checks happen about once a day (updates.ts) */
-  lastUpdateCheck?: number }
+  lastUpdateCheck?: number
+  /** Remote OpenAI-compatible / Google Colab LLM offload settings (API key sealed via safeStorage) */
+  remoteLlm?: StoredRemoteLlm }
+
+export const remoteLlmSetting = (s: Settings): RemoteLlmConfig => normalizeRemoteLlmConfig(s.remoteLlm)
+export const remoteLlmPublicSetting = (s: Settings): RemoteLlmPublicConfig => ({
+  ...remoteLlmSetting(s),
+  hasApiKey: !!s.remoteLlm?.apiKeySealed,
+})
 
 /** A missing welcome flag is not a fresh install; a profile with either settings or notes is already in use. */
 export function beginReminderOnboarding(file: string): void {

@@ -466,6 +466,20 @@ const api: YogurtApi = {
       return () => { ipcRenderer.removeListener('nav:go', on) }
     },
   },
+  remoteLlm: {
+    get: () => ipcRenderer.invoke('remote-llm:get'),
+    set: (patch) => ipcRenderer.invoke('remote-llm:set', patch),
+    status: () => ipcRenderer.invoke('remote-llm:status'),
+    onStatus: (cb) => {
+      const on = (_e: unknown, status: import('../shared/remoteLlm').RemoteLlmStatus) => cb(status)
+      ipcRenderer.on('remote-llm:status', on)
+      return () => { ipcRenderer.removeListener('remote-llm:status', on) }
+    },
+    test: (override) => ipcRenderer.invoke('remote-llm:test', override),
+    listColabAccounts: () => ipcRenderer.invoke('remote-llm:colab-accounts'),
+    allocateColab: (forceNew) => ipcRenderer.invoke('remote-llm:colab-allocate', forceNew),
+    stopColab: (opts) => ipcRenderer.invoke('remote-llm:colab-stop', opts),
+  },
 }
 ipcRenderer.on('window:fullscreen', (_event, fullscreen: boolean) => {
   document.documentElement.toggleAttribute('data-fullscreen', fullscreen === true)
