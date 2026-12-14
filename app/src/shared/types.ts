@@ -443,6 +443,17 @@ export type YogurtApi = {
     /** English only or Multi-language: the meeting being recorded and the next ones */
     setSpoken(v: import('./spoken').Spoken): Promise<void>
   }
+  /** Remote LLM / Google Colab offload configuration and session lifecycle */
+  remoteLlm?: {
+    get(): Promise<import('./remoteLlm').RemoteLlmPublicConfig>
+    set(patch: import('./remoteLlm').RemoteLlmUpdate): Promise<import('./remoteLlm').RemoteLlmPublicConfig>
+    status(): Promise<import('./remoteLlm').RemoteLlmStatus>
+    onStatus(cb: (status: import('./remoteLlm').RemoteLlmStatus) => void): () => void
+    test(override?: { baseUrl?: string; apiKey?: string | null }): Promise<import('./remoteLlm').RemoteLlmTestResult>
+    listColabAccounts(): Promise<{ ok: boolean; accounts: import('./remoteLlm').ColabAccountSummary[]; error?: string }>
+    allocateColab(forceNew?: boolean): Promise<{ ok: boolean; status: import('./remoteLlm').RemoteLlmStatus; error?: string }>
+    stopColab(opts?: { accountId?: string; sessionName?: string }): Promise<{ stopOk: boolean; message?: string }>
+  }
   /** finds meetings by date, title, attendees, folders, transcript and notes; nothing typed: the latest. folder: only the meetings in it */
   search: {
     query(q: string, folder?: string, people?: Person[]): Promise<SearchResult[]>

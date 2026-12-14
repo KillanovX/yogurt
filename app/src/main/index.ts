@@ -41,7 +41,7 @@ import { isFake, modelsFolder, userDataDir } from './paths'
 import { ensureDesktopEntry } from './linuxDesktopEntry'
 import { linkInArgs, linkRoute, registersLinks } from './meetingLink'
 import { logToFile } from './log'
-import { beginReminderOnboarding, meetingRemindersSetting, detectsMeetings, includesRecordingCredit, tellsSpeakersApart, loadSettings, localeOf, keepsRecording, recordingReminderOn, spokenSetting, stopsWhenCallEnds, updateSettings, migrateVisibility, visibilityOf, summaryLanguageSetting } from './settings'
+import { beginReminderOnboarding, meetingRemindersSetting, detectsMeetings, includesRecordingCredit, tellsSpeakersApart, loadSettings, localeOf, keepsRecording, recordingReminderOn, remoteLlmPublicSetting, remoteLlmSetting, spokenSetting, stopsWhenCallEnds, updateSettings, migrateVisibility, visibilityOf, summaryLanguageSetting } from './settings'
 import { CALL_GONE_MS, callOnMic, micPids, useCallApps, watchEveryMs, type MicApp } from './detect'
 import { systemLocale } from './locale'
 import { onLanguage, setLanguage, t } from '../shared/i18n'
@@ -95,6 +95,9 @@ import { createKeepAwake } from './keepAwake'
 import { setGenericTitles } from './titles'
 import { hideYogurt, installAppMenu } from './appMenu'
 import { backendOrder, engineShim, SHIM, UtilityEngine } from './engine'
+import { OffloadEngine, testOpenAiEndpoint } from './remoteLlm'
+import { ColabSessionManager } from './colabSession'
+import { normalizeRemoteLlmConfig, type RemoteLlmUpdate } from '../shared/remoteLlm'
 import { createNotesModel } from './notes/model'
 import { FakeEngine } from './notes/fake'
 import { hookNotes } from './notes'
@@ -318,6 +321,7 @@ function createSetup(): SetupController {
       wantsWhisper,
       quiet: () => !transcribing(),
     },
+    skipLocalLlm: () => remoteLlmSetting(loadSettings(join(userDataDir(), 'settings.json'))).enabled,
   })
 }
 /** why Parakeet is not used: the kill switch (YOGURT_ASR=whisper, or "asr": "whisper" in settings.json), or a build without parakeet-server */
@@ -1014,33 +1018,60 @@ app.whenReady().then(() => {
   // Windows and Linux: a CUDA build that won't start finds no card; Vulkan is tried next, and kept when it finds one (#32)
   const saved = loadSettings(settingsFile)
   const backends = backendOrder(process.platform, process.env, saved.notesGpuBackend)
-  const engine = isFake() ? new FakeEngine() : new UtilityEngine(join(__dirname, 'engine.js'), {
+  const localEngine = isFake() ? new FakeEngine() : new UtilityEngine(join(__dirname, 'engine.js'), {
     gpuFallback: process.platform !== 'darwin', cpuCrashes: process.platform === 'linux' && !shim, ...(shim ? { preload: shim } : {}),
     backends, onBackend: (b) => { console.info('NOTES', `graphics found with ${b === 'auto' ? 'the default build' : b}; kept for next time`); updateSettings(settingsFile, { notesGpuBackend: b === 'vulkan' ? b : undefined }) },
     // the card ran out of memory (#165): fewer layers from the next launch on, too
     ...(saved.notesGpuLayers ? { gpuLayers: saved.notesGpuLayers } : {}), onGpuLayers: (l) => updateSettings(settingsFile, { notesGpuLayers: l }),
   })
-  if (engine instanceof UtilityEngine) probeGpu = () => engine.probe().then((g) => {
+  if (localEngine instanceof UtilityEngine) probeGpu = () => localEngine.probe().then((g) => {
     console.info('NOTES', `graphics: ${g.gpuType || 'none'}${g.gpuNames.length ? ` (${g.gpuNames.join(', ')})` : ''}, ${g.vramTotalGB.toFixed(1)} GB`)
     return g
   }, (e) => { console.warn("couldn't check the graphics", e); return null })
+  const readRemoteConfig = () => remoteLlmSetting(loadSettings(settingsFile))
+  const readRemoteApiKey = () => {
+    const sealed = loadSettings(settingsFile).remoteLlm?.apiKeySealed
+    if (!sealed) return ''
+    try { return openSecret(sealed) } catch (err) { console.warn('REMOTE_LLM', 'could not decrypt stored API key', err); return '' }
+  }
+  const colabSession = new ColabSessionManager({
+    getConfig: readRemoteConfig,
+    testEndpoint: ({ baseUrl, apiKey, timeoutMs }) => testOpenAiEndpoint({ baseUrl, apiKey, timeoutMs }),
+    onEvent: (event) => engine.applyColabEvent(event),
+  })
+  const engine = new OffloadEngine({
+    local: localEngine,
+    getConfig: readRemoteConfig,
+    getApiKey: readRemoteApiKey,
+    localModelPath: () => setup.notesPath(),
+    colab: colabSession,
+    onStatus: (status) => { win?.webContents.send('remote-llm:status', status) },
+  })
+  const notesModelTarget = () => {
+    if (engine.isRemoteConfigured()) {
+      const cfg = readRemoteConfig()
+      return `remote:${cfg.mode}:${cfg.mode === 'colab' ? cfg.colabPreset : cfg.model}`
+    }
+    return setup.notesPath()
+  }
   // fake mode: the fixed Mac (a bigger one) unless a test asks for a 16 GB one
   const smallMac = isFake() ? process.env.YOGURT_FAKE_SMALL_MAC === '1' : isSmallMac(os.totalmem())
   const memory = notesMemory(smallMac)
-  const model = createNotesModel({ engine, modelPath: () => setup.notesPath(), onLoaded: path => setup.notesModelLoaded(path), contextSize: memory.contextSize, ...(memory.releaseSpeech ? { beforeLoad: releaseIdleSpeech } : {}) })
+  const model = createNotesModel({ engine, modelPath: notesModelTarget, onLoaded: path => { if (!path.startsWith('remote:')) setup.notesModelLoaded(path) }, contextSize: memory.contextSize, ...(memory.releaseSpeech ? { beforeLoad: releaseIdleSpeech } : {}) })
   // first run: the notes model lands after recording already works; jobs wait in the queue for it
-  // the embedding model (meaning search across meetings) runs in the same worker and is let go with the notes model
-  const embedder = createEmbedder({ engine, modelPath: () => setup.installed()?.embed, id: bundledCatalog.embedding.id, dims: bundledCatalog.embedding.dims })
-  const queue = createQueue({ recording: () => !!activeMeeting(), smallMac, idleMs: memory.idleMs, backlogMs: transcriptionBacklogMs, onIdle: async () => { await Promise.all([model.unload().catch(e => console.error('letting the notes model go failed', e)), embedder.unload()]) }, modelReady: () => !!setup.notesPath(), dictating: () => dictating })
+  // the embedding model (meaning search across meetings) always stays on the local worker
+  const embedder = createEmbedder({ engine: localEngine, modelPath: () => setup.installed()?.embed, id: bundledCatalog.embedding.id, dims: bundledCatalog.embedding.dims })
+  const queue = createQueue({ recording: () => !!activeMeeting(), smallMac, idleMs: memory.idleMs, backlogMs: transcriptionBacklogMs, onIdle: async () => { await Promise.all([model.unload().catch(e => console.error('letting the notes model go failed', e)), embedder.unload()]) }, modelReady: () => !!notesModelTarget(), dictating: () => dictating })
   onDictation = () => queue.dictationChanged()
   // set once the voice model exists, further down
   let voiceActivity: (() => { file: string; inUse: boolean; fraction?: number } | undefined) | undefined
   const modelStorage = createModelStorage({ dir: modelsFolder(), catalog: loadCatalog({ bundled: bundledCatalog, licenses }),
     activity: () => {
       const activity = setup.modelActivity(), voice = voiceActivity?.()
+      const loadedLocal = model.loaded()?.startsWith('remote:') ? undefined : model.loaded()
       // the voice model counts as in use while Tell speakers apart is on, and as downloading while it is fetched
       return { ...activity, downloads: voice?.fraction === undefined ? activity.downloads : new Map([...activity.downloads, [voice.file, voice.fraction]]),
-        inUse: [...modelsInUse(setup.installed(), model.loaded()), ...(voice?.inUse ? [voice.file] : [])], installed: setup.installed(), parakeetOff: !!parakeetOff() }
+        inUse: [...modelsInUse(setup.installed(), loadedLocal), ...(voice?.inUse ? [voice.file] : [])], installed: setup.installed(), parakeetOff: !!parakeetOff() }
     },
     ...(isFake() ? { sha256Override: 'FAKE' } : {}),
   })
@@ -1050,6 +1081,63 @@ app.whenReady().then(() => {
     await model.unload()
     remove()
   }, 'enhance')))
+  ipcMain.handle('remote-llm:get', () => remoteLlmPublicSetting(loadSettings(settingsFile)))
+  ipcMain.handle('remote-llm:set', (_e, rawPatch: unknown) => {
+    const patch = (rawPatch && typeof rawPatch === 'object' ? rawPatch : {}) as RemoteLlmUpdate
+    const current = loadSettings(settingsFile)
+    const { apiKey, ...rest } = patch
+    const nextConfig = normalizeRemoteLlmConfig({ ...remoteLlmSetting(current), ...rest })
+    let apiKeySealed = current.remoteLlm?.apiKeySealed
+    if (apiKey === null) apiKeySealed = undefined
+    else if (typeof apiKey === 'string' && apiKey.trim()) apiKeySealed = sealSecret(apiKey.trim())
+    const updated = updateSettings(settingsFile, {
+      remoteLlm: { ...nextConfig, ...(apiKeySealed ? { apiKeySealed } : {}) },
+    })
+    engine.notifyConfigChanged()
+    if (nextConfig.enabled) {
+      queue.modelArrived()
+      conversations.refresh()
+    } else {
+      setup.ensureLocalNotesModel()
+    }
+    return remoteLlmPublicSetting(updated)
+  })
+  ipcMain.handle('remote-llm:status', () => engine.status())
+  ipcMain.handle('remote-llm:test', async (_e, override?: { baseUrl?: string; apiKey?: string | null }) => {
+    const cfg = readRemoteConfig()
+    const baseUrl = override?.baseUrl?.trim() || (cfg.mode === 'colab' ? colabSession.activeEndpoint()?.baseUrl : '') || cfg.baseUrl
+    const apiKey = override?.apiKey === null
+      ? ''
+      : typeof override?.apiKey === 'string' && override.apiKey.trim()
+        ? override.apiKey.trim()
+        : (cfg.mode === 'colab' ? colabSession.activeEndpoint()?.apiKey : '') || readRemoteApiKey()
+    return testOpenAiEndpoint({ baseUrl, apiKey })
+  })
+  ipcMain.handle('remote-llm:colab-accounts', async () => {
+    try {
+      const accounts = await colabSession.listAccounts()
+      return { ok: true, accounts }
+    } catch (err) {
+      return { ok: false, accounts: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+  ipcMain.handle('remote-llm:colab-allocate', async (_e, forceNew?: unknown) => {
+    try {
+      await colabSession.ensureSession({ forceNew: forceNew === true })
+      queue.modelArrived()
+      conversations.refresh()
+      return { ok: true, status: engine.status() }
+    } catch (err) {
+      return { ok: false, status: engine.status(), error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+  ipcMain.handle('remote-llm:colab-stop', async (_e, opts?: { accountId?: string; sessionName?: string }) => {
+    try {
+      return await colabSession.stopSession(opts ?? {})
+    } catch (err) {
+      return { stopOk: false, message: err instanceof Error ? err.message : String(err) }
+    }
+  })
   setup.onNotesModel(() => { queue.modelArrived(); conversations.refresh() })
   // chat across meetings: every finished meeting chunked and embedded in the background, last in the queue
   const library = new Library(store.db)
@@ -1058,6 +1146,7 @@ app.whenReady().then(() => {
   // found on disk at every launch: the catch-up's pass covers that (one pass, not two: each reads every transcript line)
   let launchIndexed = false
   setup.onEmbedModel(() => { if (launchIndexed) void indexer.schedule() })
+  onMeetingStart(() => { if (!isFake()) colabSession.warmForMeeting() })
   onMeetingStop(() => queue.recordingChanged())
   // the meeting is read into the model as it happens, so its notes start within seconds of stopping
   const readAhead = hookReadAhead({
@@ -1252,13 +1341,13 @@ app.whenReady().then(() => {
     betaEnabled: () => true,
     locale: () => localeTag(app.getSystemLocale()),
     // test mode's stand-in model makes no tool calls: it answers the one-shot way
-    agentEnabled: () => !isFake() && agentEnabled(true, bundledCatalog.models.find(m => m.builds.some(b => basename(setup.notesPath() ?? '') === b.url.split('/').pop()))?.id),
-    store, library, indexer, embedder, queue, model, onProcessor: () => 'onProcessor' in engine && engine.onProcessor(),
+    agentEnabled: () => !isFake() && (engine.isRemoteConfigured() || agentEnabled(true, bundledCatalog.models.find(m => m.builds.some(b => basename(setup.notesPath() ?? '') === b.url.split('/').pop()))?.id)),
+    store, library, indexer, embedder, queue, model, onProcessor: () => engine.onProcessor(),
     send: (v) => {
       win?.webContents.send('conversations:changed', v)
       if (v.chips.length === 1 && v.chips[0].kind === 'meeting') win?.webContents.send('chat:changed', { ...v, meetingId: v.chips[0].id })
     }, sendList: (l) => win?.webContents.send('conversations:list', l),
-    waitsForMeeting, waitsForModel: () => !setup.notesPath(),
+    waitsForMeeting, waitsForModel: () => !notesModelTarget(),
     // a meeting read in ahead during a recording only where reading ahead is allowed (32 GB and up; the fake Mac is big)
     warmAllowed: () => !activeMeeting() || (isFake() ? !smallMac : readAheadAllowed(os.totalmem())),
   })
@@ -1369,7 +1458,7 @@ app.whenReady().then(() => {
     setMyNotes: (id, md) => noteSaved(id, notes.replace(id, 'mine', md)),
     setSummary: (id, md) => noteSaved(id, notes.replace(id, 'enhanced', md)),
     rewriteSummary: (id, instruction) => (['waiting', 'writing'].includes(notes.view(id).status) || !writeAgain(id, instruction) ? 'busy' : 'queued'),
-    notesReady: () => !!setup.notesPath(),
+    notesReady: () => !!notesModelTarget(),
     startRecording: (o) => recordingControls?.start(o) ?? Promise.resolve({ error: 'failed' as const }),
     pauseRecording: (id, paused) => recordingControls?.pause(id, paused) ?? false,
     stopRecording: (id) => { if (activeMeeting()?.id !== id) return false; stopMeeting(id, 'ai-app'); return true },
@@ -1518,7 +1607,8 @@ app.whenReady().then(() => {
       // Music, recorder files and transcription still receive the same bounded graceful shutdown.
       // the companion says goodbye on the network (so the phone sees the computer leave), for half a second at most
       const companionStopped = Promise.race([companion?.stop(), new Promise((r) => setTimeout(r, 500))])
-      await Promise.all([media.resume(), settleRecording().then(() => settleTranscription()), companionStopped])
+      const colabStopped = Promise.race([colabSession.stopOnQuit(), new Promise((r) => setTimeout(r, 8000))])
+      await Promise.all([media.resume(), settleRecording().then(() => settleTranscription()), companionStopped, colabStopped])
       allowQuit = true
       finishQuit()
     })().catch((err) => console.error('quit was cancelled because saving or shutdown failed', err)).finally(() => {
@@ -1773,6 +1863,7 @@ app.whenReady().then(() => {
   else if (quietStart!.window()) createWindow()
   startDetection(() => calendarLinks?.invalidate(), mics, settingsFile)
   void setup.start()
+  if (!isFake()) colabSession.startOnLaunch()
   // new versions from GitHub Releases, downloaded in the background and installed on quit
   const updatesAvailable = updatesOn({ packaged: app.isPackaged, fake: isFake(), profile: !!process.env.YOGURT_USER_DATA, platform: process.platform, appImage: !!process.env.APPIMAGE,
     feed: app.isPackaged && existsSync(join(process.resourcesPath, 'app-update.yml')),

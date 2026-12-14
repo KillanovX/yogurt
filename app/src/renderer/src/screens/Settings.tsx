@@ -7,6 +7,7 @@ import { OpenShortcutSetting } from '../components/OpenShortcutSetting'
 import { Shortcuts } from '../components/Shortcuts'
 import { MeetingReminderSetting } from '../components/MeetingReminderSetting'
 import { ModelsSettings } from '../components/ModelsSettings'
+import { RemoteLlmSettings } from '../components/RemoteLlmSettings'
 import { settingsRoute, type SettingsDetail, type SettingsSection } from '../../../shared/routes'
 import { TRASH_DAYS } from '../../../shared/trash'
 import { detailFor, sectionFor, sections } from '../settingsSections'
@@ -244,6 +245,7 @@ export function Settings({ revision = 0, indexing = false, focus }: { revision?:
             </div>
             <NotesModel reveal={focus === 'notes-model'} />
           </div>
+          <RemoteLlmSettings />
         </>)}
         {detailPage('dictation', 'dictation-options', t('Dictation options'), () => <DictationSettings page="options" />)}
         {detailPage('connections', 'calendars', t('Calendars'), () => window.yogurt.capabilities.calendar && <CalendarSettings heading={false} connect={focus === 'calendar'} access={perms?.calendar} onAccessChanged={reload} />)}
